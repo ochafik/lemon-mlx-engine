@@ -4,6 +4,7 @@
 #include <mlx-lm/llm/llm_factory.h>
 #include <mlx-lm/common/chat_session.h>
 #include <mlx-lm/common/generate.h>
+#include <mlx-lm/common/kv_cache.h>
 #include <mlx-lm/common/model_container.h>
 #include <mlx/mlx.h>
 #include <iostream>
@@ -32,9 +33,10 @@ struct CliArgs {
     size_t memory_limit_mb = 0;
     bool no_think = false;
     bool raw_mode = false;  // Skip chat template, use raw encoding
-    int kv_bits = 0;        // KV cache quantization bits (0=off, 4 or 8)
+    float kv_bits = 0.0f;   // KV cache quantization bits (0=off, e.g. 3.5/4/8)
     int kv_group_size = 64; // KV cache quantization group size
     int ctx_size = 0;       // Context size for KV cache pre-allocation (0=auto)
+    std::string cache_quant_policy = "uniform";  // see KVQuantPolicy
 };
 
 static CliArgs parse_args(int argc, char* argv[]) {
@@ -49,8 +51,9 @@ static CliArgs parse_args(int argc, char* argv[]) {
                   << "  --memory-limit MB       GPU wired memory limit\n"
                   << "  --no-think              Disable thinking/reasoning (Qwen3)\n"
                   << "  --raw                   Skip chat template, raw encoding\n"
-                  << "  --kv-bits N             KV cache quantization (0=off, 4 or 8)\n"
+                  << "  --kv-bits F             KV cache quantization bits (0=off; fractional ok, e.g. 3.5)\n"
                   << "  --kv-group-size N       KV cache quant group size (default: 64)\n"
+                  << "  --cache-quant-policy P  KV compression: uniform|turboquant|hadamard|q8kv (default: uniform)\n"
                   << "  --ctx-size N            Pre-allocate KV cache for N tokens (0=auto)\n";
         std::exit(1);
     }
@@ -74,9 +77,11 @@ static CliArgs parse_args(int argc, char* argv[]) {
         } else if (flag == "--raw") {
             args.raw_mode = true;
         } else if (flag == "--kv-bits" && i + 1 < argc) {
-            args.kv_bits = std::stoi(argv[++i]);
+            args.kv_bits = std::stof(argv[++i]);
         } else if (flag == "--kv-group-size" && i + 1 < argc) {
             args.kv_group_size = std::stoi(argv[++i]);
+        } else if (flag == "--cache-quant-policy" && i + 1 < argc) {
+            args.cache_quant_policy = argv[++i];
         } else if (flag == "--ctx-size" && i + 1 < argc) {
             args.ctx_size = std::stoi(argv[++i]);
         }
@@ -128,9 +133,10 @@ int main(int argc, char* argv[]) {
         if (args.ctx_size > 0) {
             params.ctx_size = args.ctx_size;
         }
-        if (args.kv_bits > 0) {
+        if (args.kv_bits > 0.0f) {
             params.kv_bits = args.kv_bits;
             params.kv_group_size = args.kv_group_size;
+            params.kv_quant_policy = mlx_lm::parse_kv_quant_policy(args.cache_quant_policy);
         }
 
         // Use ChatSession if chat template is available and not in raw mode.

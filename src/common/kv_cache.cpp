@@ -3,6 +3,11 @@
 #include <mlx-lm/common/kv_cache.h>
 #include <mlx/mlx.h>
 
+#include <cmath>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+
 // Direct GPU KV cache write — bypasses MLX's functional array model.
 // Implemented in ROCm eval.cpp; only available on GPU backend.
 extern "C" void mlx_gpu_memcpy_async(void* dst, const void* src, size_t bytes);
@@ -284,27 +289,85 @@ QuantizedKVCache QuantizedKVCache::from_simple(
     return qc;
 }
 
+// --- KVQuantPolicy parsing ---
+
+KVQuantPolicy parse_kv_quant_policy(const std::string& s) {
+    if (s == "uniform")    return KVQuantPolicy::uniform;
+    if (s == "turboquant") return KVQuantPolicy::turboquant;
+    if (s == "hadamard")   return KVQuantPolicy::hadamard;
+    if (s == "q8kv")       return KVQuantPolicy::q8kv;
+    throw std::invalid_argument(
+        "Unknown --cache-quant-policy '" + s +
+        "' (expected: uniform, turboquant, hadamard, q8kv)");
+}
+
+const char* kv_quant_policy_name(KVQuantPolicy p) {
+    switch (p) {
+        case KVQuantPolicy::uniform:    return "uniform";
+        case KVQuantPolicy::turboquant: return "turboquant";
+        case KVQuantPolicy::hadamard:   return "hadamard";
+        case KVQuantPolicy::q8kv:       return "q8kv";
+    }
+    return "?";
+}
+
 void maybe_quantize_kv_cache(
     std::vector<KVCache>& cache,
-    std::optional<int> kv_bits,
+    std::optional<float> kv_bits,
     int kv_group_size,
-    int quantized_kv_start)
+    int quantized_kv_start,
+    KVQuantPolicy policy)
 {
     if (!kv_bits.has_value()) return;
     if (cache.empty()) return;
     if (cache[0].is_quantized()) return;
     if (cache[0].offset() <= quantized_kv_start) return;
 
-    for (size_t i = 0; i < cache.size(); i++) {
-        auto& c = cache[i];
-        if (!c.is_quantized() && c.offset() > 0) {
-            auto st = c.state();
-            if (st.size() == 2) {
-                QuantizedKVCache qc(kv_group_size, kv_bits.value());
-                qc.update(st[0], st[1]);
-                cache[i] = KVCache(std::move(qc));
+    float bits_f = kv_bits.value();
+
+    switch (policy) {
+        case KVQuantPolicy::uniform: {
+            // mx::quantize takes integer bits — round to nearest whole bit
+            // and warn once if a fractional value was requested.
+            int bits = static_cast<int>(std::lround(bits_f));
+            if (std::fabs(bits_f - static_cast<float>(bits)) > 1e-6f) {
+                static bool warned = false;
+                if (!warned) {
+                    std::cerr << "[kv-cache] uniform policy ignores fractional --kv-bits "
+                              << bits_f << ", rounding to " << bits << "\n";
+                    warned = true;
+                }
             }
+            for (size_t i = 0; i < cache.size(); i++) {
+                auto& c = cache[i];
+                if (!c.is_quantized() && c.offset() > 0) {
+                    auto st = c.state();
+                    if (st.size() == 2) {
+                        QuantizedKVCache qc(kv_group_size, bits);
+                        qc.update(st[0], st[1]);
+                        cache[i] = KVCache(std::move(qc));
+                    }
+                }
+            }
+            return;
         }
+        case KVQuantPolicy::turboquant:
+            // TODO(I5): port BatchTurboQuantKVCache from mlx-vlm-private
+            //           (Hadamard butterfly + QJL + PolarQuant).
+            throw std::runtime_error(
+                "turboquant policy not yet implemented; "
+                "--cache-quant-policy=uniform for now");
+        case KVQuantPolicy::hadamard:
+            // TODO(I9): Walsh-Hadamard pre-rotation + affine quant
+            //           (see llama.cpp #22631 / ik_llama --k-cache-hadamard).
+            throw std::runtime_error(
+                "hadamard policy not yet implemented; "
+                "--cache-quant-policy=uniform for now");
+        case KVQuantPolicy::q8kv:
+            // TODO(I8): row-major Q8 KV layout (port from ik_llama.cpp).
+            throw std::runtime_error(
+                "q8kv policy not yet implemented; "
+                "--cache-quant-policy=uniform for now");
     }
 }
 
