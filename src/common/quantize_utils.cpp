@@ -21,6 +21,7 @@ void register_quantized_weights(
 
     int default_group_size = plq.default_quantization->group_size;
     int default_bits = plq.default_quantization->bits;
+    QuantizationMode default_mode = plq.default_quantization->mode;
 
     auto& reg = QuantizedWeightRegistry::instance();
 
@@ -45,11 +46,14 @@ void register_quantized_weights(
         // Check per-layer quantization overrides
         int group_size = default_group_size;
         int bits = default_bits;
+        QuantizationMode mode = default_mode;
         auto layer_quant = plq.quantization_for(prefix);
         if (layer_quant.has_value()) {
             group_size = layer_quant->group_size;
             bits = layer_quant->bits;
+            mode = layer_quant->mode;
         }
+        const std::string mode_str = to_mlx_mode_string(mode);
 
         // Get scales and optional biases
         auto& scales = weights.at(scales_key);
@@ -64,9 +68,12 @@ void register_quantized_weights(
         bool is_embedding = (prefix.find("embed") != std::string::npos);
 
         if (is_embedding) {
-            // Dequantize in-place so load_weights() gets the float weight
+            // Dequantize in-place so load_weights() gets the float weight.
+            // Note: mx::dequantize takes the same `mode` keyword as
+            // quantized_matmul, so MXFP4/NVFP4 embeddings dequantize correctly.
             auto& packed = weights.at(weight_key);
-            packed = mx::dequantize(packed, scales, biases, group_size, bits);
+            packed = mx::dequantize(packed, scales, biases, group_size, bits,
+                                    mode_str);
         } else {
             // Find the model's member array address for this weight
             auto wm_it = weight_map.find(weight_key);
@@ -75,7 +82,8 @@ void register_quantized_weights(
                 continue;
             }
             mx::array* member_ptr = wm_it->second;
-            reg.register_weight(member_ptr, scales, biases, group_size, bits);
+            reg.register_weight(member_ptr, scales, biases,
+                                group_size, bits, mode_str);
         }
 
         // Remove scales/biases from the weight map so they don't get
@@ -99,6 +107,7 @@ std::unordered_map<std::string, mx::array> dequantize_weights(
 
     int default_group_size = plq.default_quantization->group_size;
     int default_bits = plq.default_quantization->bits;
+    QuantizationMode default_mode = plq.default_quantization->mode;
 
     std::vector<std::string> prefixes;
     for (auto& [key, _] : weights) {
@@ -122,20 +131,23 @@ std::unordered_map<std::string, mx::array> dequantize_weights(
 
         int group_size = default_group_size;
         int bits = default_bits;
+        QuantizationMode mode = default_mode;
         auto layer_quant = plq.quantization_for(prefix);
         if (layer_quant.has_value()) {
             group_size = layer_quant->group_size;
             bits = layer_quant->bits;
+            mode = layer_quant->mode;
         }
+        const std::string mode_str = to_mlx_mode_string(mode);
 
         auto biases_it = weights.find(biases_key);
         if (biases_it != weights.end()) {
             weight = mx::dequantize(weight, scales, biases_it->second,
-                                    group_size, bits);
+                                    group_size, bits, mode_str);
             weights.erase(biases_it);
         } else {
             weight = mx::dequantize(weight, scales, std::nullopt,
-                                    group_size, bits);
+                                    group_size, bits, mode_str);
         }
 
         weights.erase(scales_key);

@@ -73,7 +73,7 @@ mx::array SwitchLinear::operator()(
             /*transpose=*/true,
             /*group_size=*/qi->group_size,
             /*bits=*/qi->bits,
-            /*mode=*/"affine",
+            /*mode=*/qi->mode,
             /*sorted_indices=*/sorted_indices);
     } else {
         auto weight_t = mx::swapaxes(weight_, -1, -2);
