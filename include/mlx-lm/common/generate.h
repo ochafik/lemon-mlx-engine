@@ -306,9 +306,10 @@ private:
     int token_count_ = 0;
 
     // KV cache quantization parameters.
-    std::optional<int> kv_bits_;
+    std::optional<float> kv_bits_;
     int kv_group_size_ = 64;
     int quantized_kv_start_ = 0;
+    KVQuantPolicy kv_quant_policy_ = KVQuantPolicy::uniform;
 
     // Timing.
     double prompt_prefill_time_ = 0.0;
