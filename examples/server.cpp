@@ -40,11 +40,12 @@ struct CliArgs {
     float repetition_penalty = 0.0f;
     size_t memory_limit_mb = 0;
     bool no_think = false;
-    int kv_bits = 0;
+    float kv_bits = 0.0f;
     int kv_group_size = 64;
     int ctx_size = 0;
     bool no_download = false;
     int max_loaded = 1;
+    std::string cache_quant_policy = "uniform";
 };
 
 static CliArgs parse_args(int argc, char* argv[]) {
@@ -73,9 +74,11 @@ static CliArgs parse_args(int argc, char* argv[]) {
         } else if (flag == "--max-loaded" && i + 1 < argc) {
             args.max_loaded = std::stoi(argv[++i]);
         } else if (flag == "--kv-bits" && i + 1 < argc) {
-            args.kv_bits = std::stoi(argv[++i]);
+            args.kv_bits = std::stof(argv[++i]);
         } else if (flag == "--kv-group-size" && i + 1 < argc) {
             args.kv_group_size = std::stoi(argv[++i]);
+        } else if (flag == "--cache-quant-policy" && i + 1 < argc) {
+            args.cache_quant_policy = argv[++i];
         } else if (flag == "--ctx-size" && i + 1 < argc) {
             args.ctx_size = std::stoi(argv[++i]);
         } else if (flag == "-h" || flag == "--help") {
@@ -95,8 +98,9 @@ static CliArgs parse_args(int argc, char* argv[]) {
                       << "  --no-think              Disable thinking/reasoning\n"
                       << "  --no-download           Don't auto-download models from HF Hub\n"
                       << "  --max-loaded N          Max models in memory (default: 1, LRU eviction)\n"
-                      << "  --kv-bits N             KV cache quantization (0=off, 4 or 8)\n"
+                      << "  --kv-bits F             KV cache quantization bits (0=off; fractional ok, e.g. 3.5)\n"
                       << "  --kv-group-size N       KV cache quant group size (default: 64)\n"
+                      << "  --cache-quant-policy P  KV compression: uniform|turboquant|hadamard|q8kv (default: uniform)\n"
                       << "  --ctx-size N            Pre-allocate KV cache (0=auto)\n"
                       << "\n"
                       << "Endpoints:\n"
@@ -142,9 +146,10 @@ int main(int argc, char* argv[]) {
         if (args.repetition_penalty > 0.0f) {
             default_params.repetition_penalty = args.repetition_penalty;
         }
-        if (args.kv_bits > 0) {
+        if (args.kv_bits > 0.0f) {
             default_params.kv_bits = args.kv_bits;
             default_params.kv_group_size = args.kv_group_size;
+            default_params.kv_quant_policy = mlx_lm::parse_kv_quant_policy(args.cache_quant_policy);
         }
         if (args.ctx_size > 0) {
             default_params.ctx_size = args.ctx_size;

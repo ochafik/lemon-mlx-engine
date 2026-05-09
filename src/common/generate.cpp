@@ -369,7 +369,7 @@ mx::array TokenIterator::step(const LMInput::Text& previous) {
         cache_.empty() ? nullptr : &cache_,
         state_.has_value() ? &state_.value() : nullptr);
     state_ = result.state;
-    maybe_quantize_kv_cache(cache_, kv_bits_, kv_group_size_, quantized_kv_start_);
+    maybe_quantize_kv_cache(cache_, kv_bits_, kv_group_size_, quantized_kv_start_, kv_quant_policy_);
 
     return convert_to_token(result.logits);
 }
@@ -420,6 +420,7 @@ TokenIterator::TokenIterator(
     , max_tokens_(params.max_tokens)
     , kv_bits_(params.kv_bits)
     , kv_group_size_(params.kv_group_size)
+    , kv_quant_policy_(params.kv_quant_policy)
     , quantized_kv_start_(params.quantized_kv_start)
 {
     prompt_prefill_time_ = measure([&]() {
