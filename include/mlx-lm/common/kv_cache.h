@@ -3,12 +3,30 @@
 
 #include <mlx/mlx.h>
 #include <optional>
+#include <string>
 #include <vector>
 
 namespace mlx_lm {
 
 // Forward declaration — defined in attention_utils.h.
 class AttentionMask;
+
+// KV-cache quantization policy. Selects which compression scheme is applied
+// when `kv_bits` is set on `GenerateParameters`. Today only `uniform` is
+// implemented; the other variants are scaffolded so cmdline plumbing lands
+// before the kernels do (see LEMON_MLX_IMPROVEMENTS.md, items I5/I8/I9).
+enum class KVQuantPolicy {
+    uniform,    // affine per-group quant via mx::quantize (existing path)
+    turboquant, // TurboQuant (Hadamard + QJL + PolarQuant) — TODO I5
+    hadamard,   // Walsh-Hadamard pre-rotation + affine — TODO I9
+    q8kv,       // row-major Q8 KV layout (ik_llama port) — TODO I8
+};
+
+// Parse `--cache-quant-policy` value. Throws std::invalid_argument on unknown.
+KVQuantPolicy parse_kv_quant_policy(const std::string& s);
+
+// Inverse of parse_kv_quant_policy — for diagnostics.
+const char* kv_quant_policy_name(KVQuantPolicy p);
 
 // Create a causal attention mask.
 mlx::core::array create_causal_mask(
@@ -269,10 +287,16 @@ private:
 // Dynamically convert KVCacheSimple entries to QuantizedKVCache.
 // Called per-token after `quantized_kv_start` tokens have been generated.
 // Matches Swift's maybeQuantizeKVCache().
+//
+// `kv_bits` is a float so non-integer bit-widths (e.g. 3.5 bpw used by
+// TurboQuant) can be requested from the cmdline. The `uniform` policy
+// rounds to the nearest whole bit (MLX's mx::quantize takes an int);
+// other policies pass the float through.
 void maybe_quantize_kv_cache(
     std::vector<KVCache>& cache,
-    std::optional<int> kv_bits,
+    std::optional<float> kv_bits,
     int kv_group_size = 64,
-    int quantized_kv_start = 0);
+    int quantized_kv_start = 0,
+    KVQuantPolicy policy = KVQuantPolicy::uniform);
 
 } // namespace mlx_lm
