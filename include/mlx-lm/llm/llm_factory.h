@@ -28,4 +28,11 @@ ModelContext load_llm(
     const std::string& model_id,
     const std::string& cache_dir = "");
 
+// Same, but with an explicit ModelConfiguration so callers can pass
+// `--per-tensor-quant` recipes and other overrides.
+ModelContext load_llm(
+    const std::string& model_id,
+    const ModelConfiguration& config,
+    const std::string& cache_dir = "");
+
 } // namespace mlx_lm

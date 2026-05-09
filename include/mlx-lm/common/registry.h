@@ -3,9 +3,11 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace mlx_lm {
 
@@ -48,6 +50,12 @@ private:
     std::unordered_map<std::string, CreatorFn> creators_;
 };
 
+} // namespace mlx_lm
+
+#include <mlx-lm/common/per_tensor_recipe.h>
+
+namespace mlx_lm {
+
 // ModelConfiguration holds metadata about a specific model.
 struct ModelConfiguration {
     std::string id;
@@ -55,6 +63,11 @@ struct ModelConfiguration {
     std::optional<std::string> override_tokenizer;
     std::vector<std::string> extra_eos_tokens;
     std::optional<std::vector<int>> eos_token_ids;
+
+    // Optional per-tensor recipe overlay (CLI `--per-tensor-quant`). If
+    // non-empty, applied on top of the checkpoint's quantization config
+    // before weights are registered with the QuantizedWeightRegistry.
+    PerTensorRecipe per_tensor_recipe;
 };
 
 // AbstractModelRegistry maps model IDs to ModelConfiguration.

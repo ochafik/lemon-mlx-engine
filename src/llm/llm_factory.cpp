@@ -273,6 +273,37 @@ ModelContext load_llm_from_directory(
     // Load weights from safetensors
     auto weights = load_safetensors_from_directory(model_directory);
 
+    // Apply the per-tensor recipe (--per-tensor-quant) on top of whatever
+    // the checkpoint declared. We do it here, before handing weights to
+    // the model factory, so that downstream register_quantized_weights
+    // sees the merged per-layer map.
+    if (!config.per_tensor_recipe.empty()) {
+        if (!base_config.per_layer_quantization.has_value()) {
+            // Recipe needs *some* base to merge against. Synthesize a
+            // minimal default (g=64,b=4,affine) — recipes that explicitly
+            // set every field will override every value, so this is just
+            // a backstop for partial overrides on un-quantized models.
+            PerLayerQuantization plq;
+            plq.default_quantization = Quantization{};
+            base_config.per_layer_quantization = plq;
+        }
+        // Discover prefixes that have associated `.scales` weights (i.e.
+        // the same set register_quantized_weights would walk).
+        std::vector<std::string> prefixes;
+        const std::string suffix = ".scales";
+        for (const auto& [k, _] : weights) {
+            if (k.size() > suffix.size() &&
+                k.compare(k.size() - suffix.size(), suffix.size(), suffix) == 0) {
+                auto prefix = k.substr(0, k.size() - suffix.size());
+                if (weights.count(prefix + ".weight")) {
+                    prefixes.push_back(prefix);
+                }
+            }
+        }
+        apply_per_tensor_recipe(*base_config.per_layer_quantization,
+                                config.per_tensor_recipe, prefixes);
+    }
+
     // Create model, sanitize weights, register quantized weights, load them.
     // Quantized weights stay packed (uint32) and use quantized_matmul at runtime.
     auto ctx = it->second(config_json.dump(), std::move(weights), base_config);
@@ -329,10 +360,18 @@ ModelContext load_llm(
     const std::string& model_id,
     const std::string& cache_dir)
 {
+    return load_llm(model_id, ModelConfiguration{}, cache_dir);
+}
+
+ModelContext load_llm(
+    const std::string& model_id,
+    const ModelConfiguration& caller_config,
+    const std::string& cache_dir)
+{
     // If model_id is a local directory with config.json, use it directly
     if (fs::exists(fs::path(model_id) / "config.json")) {
-        ModelConfiguration config;
-        config.id = model_id;
+        ModelConfiguration config = caller_config;
+        if (config.id.empty()) config.id = model_id;
         return load_llm_from_directory(model_id, config);
     }
 
@@ -344,15 +383,20 @@ ModelContext load_llm(
     // Download model
     auto model_dir = hub.snapshot_download(model_id);
 
+    // Start from registry-known configuration, then overlay caller fields.
     ModelConfiguration config;
     config.id = model_id;
 
-    // Check registry for known configuration
     auto& model_registry = llm_model_registry();
     auto known = model_registry.find(model_id);
     if (known.has_value()) {
         config = known.value();
     }
+    // Caller overrides registry — but only for fields the caller filled in.
+    if (!caller_config.per_tensor_recipe.empty()) {
+        config.per_tensor_recipe = caller_config.per_tensor_recipe;
+    }
+    if (!caller_config.id.empty()) config.id = caller_config.id;
 
     return load_llm_from_directory(model_dir, config);
 }

@@ -5,10 +5,13 @@
 #include <mlx-lm/common/chat_session.h>
 #include <mlx-lm/common/generate.h>
 #include <mlx-lm/common/model_container.h>
+#include <mlx-lm/common/per_tensor_recipe.h>
+#include <mlx-lm/common/registry.h>
 #include <mlx/mlx.h>
 #include <iostream>
 #include <set>
 #include <string>
+#include <vector>
 
 namespace mx = mlx::core;
 
@@ -35,6 +38,9 @@ struct CliArgs {
     int kv_bits = 0;        // KV cache quantization bits (0=off, 4 or 8)
     int kv_group_size = 64; // KV cache quantization group size
     int ctx_size = 0;       // Context size for KV cache pre-allocation (0=auto)
+    // Per-tensor quant overrides: each entry is `pattern=mode[:bits[:group]]`.
+    // Repeatable; later entries take precedence over earlier on overlap.
+    std::vector<std::string> per_tensor_quant_specs;
 };
 
 static CliArgs parse_args(int argc, char* argv[]) {
@@ -51,7 +57,11 @@ static CliArgs parse_args(int argc, char* argv[]) {
                   << "  --raw                   Skip chat template, raw encoding\n"
                   << "  --kv-bits N             KV cache quantization (0=off, 4 or 8)\n"
                   << "  --kv-group-size N       KV cache quant group size (default: 64)\n"
-                  << "  --ctx-size N            Pre-allocate KV cache for N tokens (0=auto)\n";
+                  << "  --ctx-size N            Pre-allocate KV cache for N tokens (0=auto)\n"
+                  << "  --per-tensor-quant SPEC Mixed-bit override (repeatable).\n"
+                  << "                          SPEC = '<regex>=<mode>[:bits[:group]]'.\n"
+                  << "                          mode in {affine,mxfp4,mxfp8,nvfp4} or '-'.\n"
+                  << "                          E.g. '.*ffn.*=mxfp4:4:32'.\n";
         std::exit(1);
     }
     args.model_path = argv[1];
@@ -79,6 +89,8 @@ static CliArgs parse_args(int argc, char* argv[]) {
             args.kv_group_size = std::stoi(argv[++i]);
         } else if (flag == "--ctx-size" && i + 1 < argc) {
             args.ctx_size = std::stoi(argv[++i]);
+        } else if (flag == "--per-tensor-quant" && i + 1 < argc) {
+            args.per_tensor_quant_specs.emplace_back(argv[++i]);
         }
     }
     return args;
@@ -95,7 +107,20 @@ int main(int argc, char* argv[]) {
     try {
         std::cout << "Loading model: " << args.model_path << std::endl;
 
-        auto ctx = mlx_lm::load_llm(args.model_path);
+        // Build a ModelConfiguration with the optional per-tensor recipe.
+        // Empty recipe is the default and short-circuits inside the loader.
+        mlx_lm::ModelConfiguration model_config;
+        for (const auto& spec : args.per_tensor_quant_specs) {
+            model_config.per_tensor_recipe.entries.push_back(
+                mlx_lm::parse_per_tensor_override(spec));
+        }
+        if (!model_config.per_tensor_recipe.empty()) {
+            std::cerr << "Per-tensor quant recipe: "
+                      << model_config.per_tensor_recipe.entries.size()
+                      << " override(s) registered." << std::endl;
+        }
+
+        auto ctx = mlx_lm::load_llm(args.model_path, model_config);
 
         // Warmup: run a dummy forward pass to prime the GPU allocator cache.
         // Without this, the first real prompt pays ~2s of hipExtMallocWithFlags

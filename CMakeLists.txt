@@ -125,6 +125,7 @@ add_library(mlx-lm-common
     src/common/tool_calling.cpp
     src/common/tokenizer.cpp
     src/common/quantize_utils.cpp
+    src/common/per_tensor_recipe.cpp
     src/common/chat_template.cpp
     src/common/gated_delta.cpp
 )
