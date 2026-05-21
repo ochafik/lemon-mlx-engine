@@ -158,6 +158,52 @@ private:
     update_impl(const mlx::core::array& new_keys, const mlx::core::array& new_values);
 };
 
+// --- Walsh-Hadamard primitives (I9) ---
+//
+// Apply an orthonormal Walsh-Hadamard transform along the last (head_dim)
+// axis. MLX's mx::hadamard_transform with default scale 1/sqrt(D) is its
+// own inverse, so the same call dequantizes the rotated tensor.
+//
+// Requires D ∈ {power-of-2, or product power-of-2 × m where m ∈ {12,20,28}}
+// — see mlx/backend/common/hadamard.h. Typical LLM head dims (64/128) qualify.
+mlx::core::array hadamard_rotate(const mlx::core::array& x);
+mlx::core::array hadamard_inverse(const mlx::core::array& x); // alias of hadamard_rotate
+
+// Hadamard-pre-rotated quantized KV cache (I9).
+// On update:  rotate K/V along head_dim → affine quantize → store.
+// On read:    dequantize → inverse-rotate.
+// Rotation decorrelates channels, lowering MSE under affine int-N quant.
+class HadamardKVCache : public KVCacheBase<HadamardKVCache> {
+    friend class KVCacheBase<HadamardKVCache>;
+
+public:
+    struct QTuple {
+        mlx::core::array weight;
+        mlx::core::array scales;
+        mlx::core::array biases;
+    };
+
+    HadamardKVCache(int group_size, int bits)
+        : group_size_(group_size), bits_(bits) {}
+
+    std::vector<mlx::core::array> state() const { return {}; }
+
+private:
+    std::optional<QTuple> keys_;
+    std::optional<QTuple> values_;
+    int offset_ = 0;
+    int group_size_;
+    int bits_;
+
+    int offset_impl() const { return offset_; }
+    std::optional<int> max_size_impl() const { return std::nullopt; }
+    bool is_trimmable_impl() const { return false; }
+    int trim_impl(int /*n*/) { return 0; }
+
+    std::pair<mlx::core::array, mlx::core::array>
+    update_impl(const mlx::core::array& new_keys, const mlx::core::array& new_values);
+};
+
 // Mamba-style state space model cache.
 // Stores conv_state (index 0) and ssm_state (index 1).
 class MambaCache {
@@ -230,7 +276,7 @@ public:
 // std::variant internally instead of virtual dispatch.
 class KVCache {
 public:
-    using CacheVariant = std::variant<KVCacheSimple, RotatingKVCache, MambaCache, CompoundCache, QuantizedKVCache>;
+    using CacheVariant = std::variant<KVCacheSimple, RotatingKVCache, MambaCache, CompoundCache, QuantizedKVCache, HadamardKVCache>;
 
     KVCache() : impl_(KVCacheSimple{}) {}
 
@@ -239,6 +285,7 @@ public:
     explicit KVCache(MambaCache c)       : impl_(std::move(c)) {}
     explicit KVCache(CompoundCache c)    : impl_(std::move(c)) {}
     explicit KVCache(QuantizedKVCache c) : impl_(std::move(c)) {}
+    explicit KVCache(HadamardKVCache c)  : impl_(std::move(c)) {}
 
     // Access the underlying MambaCache (returns nullptr if not a MambaCache).
     // For CompoundCache, returns the MambaCache sub-part.
@@ -277,8 +324,12 @@ public:
         return std::visit([](const auto& c) { return c.state(); }, impl_);
     }
 
-    // Check if the underlying cache is a QuantizedKVCache.
-    bool is_quantized() const { return std::get_if<QuantizedKVCache>(&impl_) != nullptr; }
+    // Check if the underlying cache stores keys/values in quantized form
+    // (QuantizedKVCache or HadamardKVCache).
+    bool is_quantized() const {
+        return std::get_if<QuantizedKVCache>(&impl_) != nullptr
+            || std::get_if<HadamardKVCache>(&impl_) != nullptr;
+    }
 
 private:
     CacheVariant impl_;
