@@ -289,6 +289,101 @@ QuantizedKVCache QuantizedKVCache::from_simple(
     return qc;
 }
 
+// --- KVCacheQ8KV (row-major Q8 with per-row fp16 scale) ---
+//
+// Port of ik_llama.cpp's GGML_TYPE_Q8_KV: row-major int8 + one fp16 scale per
+// (B, H, T) row, covering all D channels. Trades per-group accuracy for a
+// contiguous decode row and a single scalar multiply per row dot product.
+//
+// Quantize:  scale = max(|x|) / 127; q = round(x / scale) clipped to [-128,127]
+// Dequant :  x ≈ q * scale  (broadcast scale across D)
+// dot_qk  :  q @ K^T == (q.float() @ K_int8.float().T) * s_row.T
+//   The cast-and-matmul lowering is enough to validate layout. A fused
+//   metal int8-row-dot kernel is a follow-up (I8.2), not in this prototype.
+
+KVCacheQ8KV::Q8Tuple KVCacheQ8KV::quantize(const mx::array& tensor) {
+    // Promote to fp32 so the row reduction and divide don't accumulate fp16
+    // rounding error; quant output is int8 anyway.
+    auto x_f32 = mx::astype(tensor, mx::float32);
+
+    auto absx = mx::abs(x_f32);
+    // Per-row max across the last axis (D); keep dims for [B,H,T,1] shape.
+    auto row_max = mx::max(absx, /*axes=*/{-1}, /*keepdims=*/true);
+
+    // scale = row_max / 127, floored so all-zero rows don't blow up the divide.
+    auto eps = mx::array(1e-12f, mx::float32);
+    auto scale = mx::divide(mx::maximum(row_max, eps),
+                            mx::array(127.0f, mx::float32));
+
+    auto q_f = mx::round(mx::divide(x_f32, scale));
+    q_f = mx::clip(q_f,
+                   std::optional<mx::array>(mx::array(-128.0f, mx::float32)),
+                   std::optional<mx::array>(mx::array(127.0f, mx::float32)));
+    auto q_i8 = mx::astype(q_f, mx::int8);
+
+    // Store scale in fp16 to match block_q8_KV's `ggml_half d` (2 bytes/row).
+    auto scale_f16 = mx::astype(scale, mx::float16);
+    return {q_i8, scale_f16};
+}
+
+mx::array KVCacheQ8KV::dequantize(
+    const Q8Tuple& qt, std::optional<mx::Dtype> dtype)
+{
+    auto target = dtype.value_or(qt.scales.dtype());
+    // Cast through fp32 for the multiply — int8 * fp16 overflows fp16 when
+    // |q| * |scale| exceeds 65504; promote then narrow at the end.
+    auto w_f32 = mx::astype(qt.weight, mx::float32);
+    auto s_f32 = mx::astype(qt.scales, mx::float32);
+    auto x = mx::multiply(w_f32, s_f32); // [B,H,T,D] * [B,H,T,1]
+    return mx::astype(x, target);
+}
+
+mx::array KVCacheQ8KV::dot_qk(const mx::array& q, const Q8Tuple& k) {
+    // q: [B, H, M, D]; k.weight: [B, H, T, D] int8; k.scales: [B, H, T, 1] fp16.
+    // q @ K^T == (q.float() @ K_int8.float().T) * s_row.T
+    auto target_dtype = q.dtype();
+
+    auto q_f = mx::astype(q, mx::float32);
+    auto k_f = mx::astype(k.weight, mx::float32);
+
+    auto k_f_t = mx::swapaxes(k_f, -2, -1);   // [B, H, D, T]
+    auto raw = mx::matmul(q_f, k_f_t);         // [B, H, M, T]
+
+    // scales [B,H,T,1] -> swap to [B,H,1,T] so it broadcasts across M.
+    auto s_f = mx::astype(k.scales, mx::float32);
+    auto s_bcast = mx::swapaxes(s_f, -2, -1);
+    auto scaled = mx::multiply(raw, s_bcast);
+
+    return mx::astype(scaled, target_dtype);
+}
+
+std::pair<mx::array, mx::array>
+KVCacheQ8KV::update_impl(const mx::array& new_keys, const mx::array& new_values) {
+    auto qk = quantize(new_keys);
+    auto qv = quantize(new_values);
+
+    if (keys_.has_value()) {
+        keys_ = Q8Tuple{
+            mx::concatenate({keys_->weight, qk.weight}, 2),
+            mx::concatenate({keys_->scales, qk.scales}, 2),
+        };
+        values_ = Q8Tuple{
+            mx::concatenate({values_->weight, qv.weight}, 2),
+            mx::concatenate({values_->scales, qv.scales}, 2),
+        };
+    } else {
+        keys_ = qk;
+        values_ = qv;
+    }
+
+    offset_ += new_keys.shape(2);
+    // Return dequantized views so the existing attention path sees fp16/bf16
+    // tensors unchanged. The decode-speed win shows up only once callers
+    // switch to the int8-aware `dot_qk` (out of scope here).
+    return {dequantize(keys_.value(), new_keys.dtype()),
+            dequantize(values_.value(), new_values.dtype())};
+}
+
 // --- KVQuantPolicy parsing ---
 
 KVQuantPolicy parse_kv_quant_policy(const std::string& s) {

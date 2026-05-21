@@ -158,6 +158,68 @@ private:
     update_impl(const mlx::core::array& new_keys, const mlx::core::array& new_values);
 };
 
+// Q8_KV row-major KV cache (port of ik_llama.cpp's GGML_TYPE_Q8_KV).
+//
+// Storage layout differs from `QuantizedKVCache` in two ways:
+//   1. Row-major per token: each (B, H, T) row holds D contiguous int8 values
+//      (the K or V channels for that token/head). This matches the decode
+//      access pattern — one row dot product per token, no strided loads.
+//   2. Per-row scale: one fp16 scalar per (B, H, T) row, covering all D
+//      channels. Simpler than affine per-group (no bias, no group_size).
+//      Quantization: scale = max(|x|) / 127, q = round(x / scale).
+//
+// Memory: ~D bytes/token/head (int8) + 2 bytes/token/head (fp16 scale)
+//   vs affine 8-bit (D bytes + ~D/group_size * 4 bytes scales+biases).
+//   For D=128 group=64: 128+8 = 136 B/token vs 128+2 = 130 B/token.
+//   The win is mainly decode speed (contiguous row) not bytes.
+class KVCacheQ8KV : public KVCacheBase<KVCacheQ8KV> {
+    friend class KVCacheBase<KVCacheQ8KV>;
+
+public:
+    // Storage for one tensor (K or V).
+    // weight: int8 [B, H, T, D]; scales: fp16 [B, H, T, 1].
+    struct Q8Tuple {
+        mlx::core::array weight; // int8
+        mlx::core::array scales; // fp16
+    };
+
+    KVCacheQ8KV() = default;
+
+    // Quantize a single tensor [B, H, T, D] (fp16/bf16/fp32) to Q8_KV.
+    static Q8Tuple quantize(const mlx::core::array& tensor);
+
+    // Dequantize a Q8_KV tuple back to the requested dtype [B, H, T, D].
+    // dtype defaults to the scales' dtype (fp16) so a round-trip preserves
+    // precision class.
+    static mlx::core::array dequantize(
+        const Q8Tuple& qt,
+        std::optional<mlx::core::Dtype> dtype = std::nullopt);
+
+    // Compute `q @ K^T` where K is Q8_KV-encoded.
+    // q: [B, H, M, D] (fp16/bf16/fp32); returns [B, H, M, T] in q's dtype.
+    static mlx::core::array dot_qk(
+        const mlx::core::array& q,
+        const Q8Tuple& k);
+
+    std::vector<mlx::core::array> state() const { return {}; }
+
+    const std::optional<Q8Tuple>& raw_keys()   const { return keys_; }
+    const std::optional<Q8Tuple>& raw_values() const { return values_; }
+
+private:
+    std::optional<Q8Tuple> keys_;
+    std::optional<Q8Tuple> values_;
+    int offset_ = 0;
+
+    int offset_impl() const { return offset_; }
+    std::optional<int> max_size_impl() const { return std::nullopt; }
+    bool is_trimmable_impl() const { return false; }
+    int trim_impl(int /*n*/) { return 0; }
+
+    std::pair<mlx::core::array, mlx::core::array>
+    update_impl(const mlx::core::array& new_keys, const mlx::core::array& new_values);
+};
+
 // Mamba-style state space model cache.
 // Stores conv_state (index 0) and ssm_state (index 1).
 class MambaCache {
@@ -230,7 +292,7 @@ public:
 // std::variant internally instead of virtual dispatch.
 class KVCache {
 public:
-    using CacheVariant = std::variant<KVCacheSimple, RotatingKVCache, MambaCache, CompoundCache, QuantizedKVCache>;
+    using CacheVariant = std::variant<KVCacheSimple, RotatingKVCache, MambaCache, CompoundCache, QuantizedKVCache, KVCacheQ8KV>;
 
     KVCache() : impl_(KVCacheSimple{}) {}
 
@@ -239,6 +301,7 @@ public:
     explicit KVCache(MambaCache c)       : impl_(std::move(c)) {}
     explicit KVCache(CompoundCache c)    : impl_(std::move(c)) {}
     explicit KVCache(QuantizedKVCache c) : impl_(std::move(c)) {}
+    explicit KVCache(KVCacheQ8KV c)      : impl_(std::move(c)) {}
 
     // Access the underlying MambaCache (returns nullptr if not a MambaCache).
     // For CompoundCache, returns the MambaCache sub-part.
@@ -277,8 +340,12 @@ public:
         return std::visit([](const auto& c) { return c.state(); }, impl_);
     }
 
-    // Check if the underlying cache is a QuantizedKVCache.
-    bool is_quantized() const { return std::get_if<QuantizedKVCache>(&impl_) != nullptr; }
+    // Check if the underlying cache stores its KV in any quantized form
+    // (affine `QuantizedKVCache` or row-major `KVCacheQ8KV`).
+    bool is_quantized() const {
+        return std::get_if<QuantizedKVCache>(&impl_) != nullptr
+            || std::get_if<KVCacheQ8KV>(&impl_) != nullptr;
+    }
 
 private:
     CacheVariant impl_;
