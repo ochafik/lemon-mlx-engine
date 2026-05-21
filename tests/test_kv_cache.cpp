@@ -170,3 +170,106 @@ TEST_CASE("maybe_quantize_kv_cache routes stub policies to throw", "[kvcache][po
         REQUIRE(!cache[0].is_quantized());
     }
 }
+
+// ---- Q8_KV row-major cache (I8) ----
+//
+// These tests exercise the new KVCacheQ8KV class directly: round-trip MSE on
+// a small random fp16 K tensor, and the cosine similarity between the fp16
+// reference `q @ K^T` and the int8 `dot_qk(q, K)`.
+
+namespace {
+
+namespace mx = mlx::core;
+
+// Mean squared error between two same-shape fp32 tensors (scalar fp32).
+mx::array tensor_mse(const mx::array& a, const mx::array& b) {
+    auto diff = mx::subtract(a, b);
+    return mx::mean(mx::multiply(diff, diff));
+}
+
+// Cosine similarity between two flattened fp32 vectors (scalar fp32).
+mx::array cosine_sim(const mx::array& a, const mx::array& b) {
+    auto af = mx::reshape(mx::astype(a, mx::float32), {-1});
+    auto bf = mx::reshape(mx::astype(b, mx::float32), {-1});
+    auto dot = mx::sum(mx::multiply(af, bf));
+    auto na  = mx::sqrt(mx::sum(mx::multiply(af, af)));
+    auto nb  = mx::sqrt(mx::sum(mx::multiply(bf, bf)));
+    auto eps = mx::array(1e-12f, mx::float32);
+    return mx::divide(dot, mx::maximum(mx::multiply(na, nb), eps));
+}
+
+}  // namespace
+
+TEST_CASE("KVCacheQ8KV round-trip MSE under 1e-3", "[kvcache][q8kv]") {
+    // Shape from the task spec: B=1, H=4, T=8, D=64.
+    const int B = 1, H = 4, T = 8, D = 64;
+    mx::random::seed(7);
+    auto k_fp16 = mx::astype(mx::random::normal({B, H, T, D}), mx::float16);
+
+    auto qt = mlx_lm::KVCacheQ8KV::quantize(k_fp16);
+
+    // Storage shapes & dtypes — confirm the row-major layout we promised.
+    REQUIRE(qt.weight.dtype() == mx::int8);
+    REQUIRE(qt.scales.dtype() == mx::float16);
+    REQUIRE(qt.weight.shape() == mx::Shape{B, H, T, D});
+    REQUIRE(qt.scales.shape() == mx::Shape{B, H, T, 1});
+
+    auto deq = mlx_lm::KVCacheQ8KV::dequantize(qt, mx::float32);
+    auto ref_f32 = mx::astype(k_fp16, mx::float32);
+
+    auto mse = tensor_mse(ref_f32, deq);
+    mx::eval(mse);
+    float mse_v = mse.item<float>();
+    INFO("Q8_KV round-trip MSE = " << mse_v);
+    REQUIRE(mse_v < 1e-3f);
+}
+
+TEST_CASE("KVCacheQ8KV dot product cosine ≥ 0.99", "[kvcache][q8kv]") {
+    const int B = 1, H = 4, M = 1, T = 8, D = 64;
+    mx::random::seed(11);
+    auto k_fp16 = mx::astype(mx::random::normal({B, H, T, D}), mx::float16);
+    auto q_fp16 = mx::astype(mx::random::normal({B, H, M, D}), mx::float16);
+
+    // Reference: full-precision q @ K^T computed in fp32.
+    auto k_f32 = mx::astype(k_fp16, mx::float32);
+    auto q_f32 = mx::astype(q_fp16, mx::float32);
+    auto ref = mx::matmul(q_f32, mx::swapaxes(k_f32, -2, -1)); // [B,H,M,T]
+
+    // Q8_KV path.
+    auto qt = mlx_lm::KVCacheQ8KV::quantize(k_fp16);
+    auto got = mlx_lm::KVCacheQ8KV::dot_qk(q_fp16, qt);       // [B,H,M,T]
+
+    auto cs = cosine_sim(ref, mx::astype(got, mx::float32));
+    mx::eval(cs);
+    float cs_v = cs.item<float>();
+    INFO("Q8_KV dot_qk cosine = " << cs_v);
+    REQUIRE(cs_v >= 0.99f);
+}
+
+TEST_CASE("KVCacheQ8KV update appends and stays quantized", "[kvcache][q8kv]") {
+    // End-to-end smoke test of update_impl + concatenation along T.
+    mlx_lm::KVCacheQ8KV cache;
+    REQUIRE(cache.offset() == 0);
+
+    mx::random::seed(13);
+    auto k1 = mx::astype(mx::random::normal({1, 4, 3, 64}), mx::float16);
+    auto v1 = mx::astype(mx::random::normal({1, 4, 3, 64}), mx::float16);
+
+    auto [k_out, v_out] = cache.update(k1, v1);
+    REQUIRE(cache.offset() == 3);
+    REQUIRE(k_out.shape(2) == 3);
+    REQUIRE(cache.raw_keys().has_value());
+    REQUIRE(cache.raw_keys()->weight.dtype() == mx::int8);
+
+    auto k2 = mx::astype(mx::random::normal({1, 4, 2, 64}), mx::float16);
+    auto v2 = mx::astype(mx::random::normal({1, 4, 2, 64}), mx::float16);
+    auto [k_out2, v_out2] = cache.update(k2, v2);
+    REQUIRE(cache.offset() == 5);
+    REQUIRE(k_out2.shape(2) == 5);
+    REQUIRE(cache.raw_keys()->weight.shape(2) == 5);
+
+    // Type-erased wrapper recognises it as quantized.
+    mlx_lm::KVCache erased(std::move(cache));
+    REQUIRE(erased.is_quantized());
+    REQUIRE(erased.offset() == 5);
+}
