@@ -509,12 +509,43 @@ void maybe_quantize_kv_cache(
             }
             return;
         }
-        case KVQuantPolicy::turboquant:
-            // TODO(I5): port BatchTurboQuantKVCache from mlx-vlm-private
-            //           (Hadamard butterfly + QJL + PolarQuant).
-            throw std::runtime_error(
-                "turboquant policy not yet implemented; "
-                "--cache-quant-policy=uniform for now");
+        case KVQuantPolicy::turboquant: {
+            // I5: Walsh-Hadamard rotate + PolarQuant (Gaussian-CDF-matched
+            // non-uniform codebook) ± QJL 1-bit residual correction. Uses
+            // TurboQuantKVCache; QJL is off by default (vanilla TurboQuant
+            // already beats affine; the 1-bit correction is an optional
+            // refinement controlled by the ctor flag, not yet plumbed
+            // through the cmdline).
+            int bits = static_cast<int>(std::lround(bits_f));
+            if (bits < 1 || bits > 8) {
+                throw std::invalid_argument(
+                    "turboquant policy requires --kv-bits in [1,8], got " +
+                    std::to_string(bits_f));
+            }
+            if (std::fabs(bits_f - static_cast<float>(bits)) > 1e-6f) {
+                // PolarQuant codebook has 2^bits levels — fractional bpw
+                // (e.g. 3.5) needs per-group bit-width selection; not yet
+                // implemented, round to nearest int.
+                static bool warned_tq = false;
+                if (!warned_tq) {
+                    std::cerr << "[kv-cache] turboquant policy ignores fractional --kv-bits "
+                              << bits_f << ", rounding to " << bits << "\n";
+                    warned_tq = true;
+                }
+            }
+            for (size_t i = 0; i < cache.size(); i++) {
+                auto& c = cache[i];
+                if (!c.is_quantized() && c.offset() > 0) {
+                    auto st = c.state();
+                    if (st.size() == 2) {
+                        TurboQuantKVCache tc(kv_group_size, bits, /*use_qjl=*/false);
+                        tc.update(st[0], st[1]);
+                        cache[i] = KVCache(std::move(tc));
+                    }
+                }
+            }
+            return;
+        }
         case KVQuantPolicy::hadamard: {
             // I9: Walsh-Hadamard pre-rotation + affine quant. Rotation along
             // head_dim decorrelates channels before quantize; the saved tuple

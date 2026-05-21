@@ -128,12 +128,13 @@ TEST_CASE("maybe_quantize_kv_cache routes stub policies to throw", "[kvcache][po
         return cache;
     };
 
-    SECTION("turboquant throws not-implemented") {
+    SECTION("turboquant path runs and quantizes the cache (I5)") {
+        // I5 is now implemented — turboquant should convert to
+        // TurboQuantKVCache which reports is_quantized() == true.
         auto cache = build_cache();
-        REQUIRE_THROWS_AS(
-            mlx_lm::maybe_quantize_kv_cache(cache, 3.5f, 64, 0,
-                                            KVQuantPolicy::turboquant),
-            std::runtime_error);
+        mlx_lm::maybe_quantize_kv_cache(cache, 4.0f, 64, 0,
+                                        KVQuantPolicy::turboquant);
+        REQUIRE(cache[0].is_quantized());
     }
     SECTION("hadamard path runs and quantizes the cache") {
         // I9 is now implemented — the policy converts entries to

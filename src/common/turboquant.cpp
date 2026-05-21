@@ -142,13 +142,11 @@ static mx::array nearest_centroid(
     const mx::array& x_norm, const mx::array& codebook)
 {
     // x_norm: [..., D] in σ-units. codebook: [L].
-    // Expand a trailing axis so broadcast picks one centroid per element.
+    // Build cb shape [1, 1, ..., 1, L] so it broadcasts against [..., D, 1].
     auto x_e = mx::expand_dims(x_norm, -1);        // [..., D, 1]
-    auto cb  = mx::reshape(codebook,
-        mx::Shape(x_norm.ndim() + 1, 1));          // [1,...,1,L]
-    auto cb_shape = cb.shape();
-    cb_shape.back() = codebook.shape(0);
-    cb = mx::reshape(codebook, cb_shape);
+    mx::Shape cb_shape(x_norm.ndim() + 1, 1);      // ndim+1 ones
+    cb_shape.back() = codebook.shape(0);           // last = L
+    auto cb = mx::reshape(codebook, cb_shape);     // [1, ..., 1, L]
 
     auto diff = mx::subtract(x_e, cb);             // [..., D, L]
     auto abs_diff = mx::abs(diff);
