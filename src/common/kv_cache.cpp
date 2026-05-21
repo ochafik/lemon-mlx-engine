@@ -289,6 +289,87 @@ QuantizedKVCache QuantizedKVCache::from_simple(
     return qc;
 }
 
+// --- Walsh-Hadamard primitive (I9) ---
+//
+// Apply the orthonormal Walsh-Hadamard transform along the last axis. MLX's
+// mx::hadamard_transform with the default scale 1/sqrt(D) makes H its own
+// inverse, so a single call is used for both forward rotation (pre-quant)
+// and inverse rotation (post-dequant). Implementation note: MLX requires
+// the last dim D = 2^k or 2^k * m for m ∈ {12, 20, 28}. Typical head dims
+// (64, 128) and group sizes are powers of 2.
+mx::array hadamard_rotate(const mx::array& x) {
+    return mx::hadamard_transform(x);
+}
+
+mx::array hadamard_inverse(const mx::array& x) {
+    // H_orthonormal is its own inverse (H = H^T, H * H / N = I, with the
+    // 1/sqrt(N) factor baked in by hadamard_transform's default).
+    return mx::hadamard_transform(x);
+}
+
+// --- HadamardKVCache (I9) ---
+
+// Quantize after pre-rotating the last (head_dim) axis with H.
+static HadamardKVCache::QTuple hadamard_quantize_kv(
+    const mx::array& tensor, int group_size, int bits)
+{
+    auto rotated = mx::hadamard_transform(tensor);
+    auto shape = rotated.shape();
+    int B = shape[0], H = shape[1], T = shape[2], D = shape[3];
+    auto flat = mx::reshape(rotated, {B * H * T, D});
+    auto result = mx::quantize(flat, group_size, bits);
+    auto& w = result[0]; auto& s = result[1]; auto& b = result[2];
+    int packed_D = w.shape(1); int scales_D = s.shape(1);
+    w = mx::reshape(w, {B, H, T, packed_D});
+    s = mx::reshape(s, {B, H, T, scales_D});
+    b = mx::reshape(b, {B, H, T, scales_D});
+    return {w, s, b};
+}
+
+// Dequantize then inverse-rotate (H is its own inverse with orthonormal scale).
+static mx::array hadamard_dequantize_kv(
+    const HadamardKVCache::QTuple& qt, int group_size, int bits)
+{
+    auto shape = qt.weight.shape();
+    int B = shape[0], H = shape[1], T = shape[2], packed_D = shape[3];
+    auto flat_w = mx::reshape(qt.weight, {B * H * T, packed_D});
+    auto flat_s = mx::reshape(qt.scales, {B * H * T, qt.scales.shape(3)});
+    auto flat_b = mx::reshape(qt.biases, {B * H * T, qt.biases.shape(3)});
+    auto deq = mx::dequantize(flat_w, flat_s, flat_b, group_size, bits);
+    int D = deq.shape(1);
+    auto reshaped = mx::reshape(deq, {B, H, T, D});
+    return mx::hadamard_transform(reshaped);
+}
+
+std::pair<mx::array, mx::array>
+HadamardKVCache::update_impl(
+    const mx::array& new_keys,
+    const mx::array& new_values)
+{
+    auto qk = hadamard_quantize_kv(new_keys, group_size_, bits_);
+    auto qv = hadamard_quantize_kv(new_values, group_size_, bits_);
+
+    if (keys_.has_value()) {
+        keys_ = QTuple{
+            mx::concatenate({keys_->weight, qk.weight}, 2),
+            mx::concatenate({keys_->scales, qk.scales}, 2),
+            mx::concatenate({keys_->biases, qk.biases}, 2)
+        };
+        values_ = QTuple{
+            mx::concatenate({values_->weight, qv.weight}, 2),
+            mx::concatenate({values_->scales, qv.scales}, 2),
+            mx::concatenate({values_->biases, qv.biases}, 2)
+        };
+    } else {
+        keys_ = qk;
+        values_ = qv;
+    }
+
+    offset_ += new_keys.shape(2);
+    return {hadamard_dequantize_kv(keys_.value(), group_size_, bits_),
+            hadamard_dequantize_kv(values_.value(), group_size_, bits_)};
+}
+
 // --- KVQuantPolicy parsing ---
 
 KVQuantPolicy parse_kv_quant_policy(const std::string& s) {
@@ -357,12 +438,33 @@ void maybe_quantize_kv_cache(
             throw std::runtime_error(
                 "turboquant policy not yet implemented; "
                 "--cache-quant-policy=uniform for now");
-        case KVQuantPolicy::hadamard:
-            // TODO(I9): Walsh-Hadamard pre-rotation + affine quant
-            //           (see llama.cpp #22631 / ik_llama --k-cache-hadamard).
-            throw std::runtime_error(
-                "hadamard policy not yet implemented; "
-                "--cache-quant-policy=uniform for now");
+        case KVQuantPolicy::hadamard: {
+            // I9: Walsh-Hadamard pre-rotation + affine quant. Rotation along
+            // head_dim decorrelates channels before quantize; the saved tuple
+            // holds the rotated quantized weights, and reads inverse-rotate
+            // after dequant. See HadamardKVCache.
+            int bits = static_cast<int>(std::lround(bits_f));
+            if (std::fabs(bits_f - static_cast<float>(bits)) > 1e-6f) {
+                static bool warned_h = false;
+                if (!warned_h) {
+                    std::cerr << "[kv-cache] hadamard policy ignores fractional --kv-bits "
+                              << bits_f << ", rounding to " << bits << "\n";
+                    warned_h = true;
+                }
+            }
+            for (size_t i = 0; i < cache.size(); i++) {
+                auto& c = cache[i];
+                if (!c.is_quantized() && c.offset() > 0) {
+                    auto st = c.state();
+                    if (st.size() == 2) {
+                        HadamardKVCache hc(kv_group_size, bits);
+                        hc.update(st[0], st[1]);
+                        cache[i] = KVCache(std::move(hc));
+                    }
+                }
+            }
+            return;
+        }
         case KVQuantPolicy::q8kv:
             // TODO(I8): row-major Q8 KV layout (port from ik_llama.cpp).
             throw std::runtime_error(
