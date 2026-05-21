@@ -458,11 +458,30 @@ void maybe_quantize_kv_cache(
             throw std::runtime_error(
                 "hadamard policy not yet implemented; "
                 "--cache-quant-policy=uniform for now");
-        case KVQuantPolicy::q8kv:
-            // TODO(I8): row-major Q8 KV layout (port from ik_llama.cpp).
-            throw std::runtime_error(
-                "q8kv policy not yet implemented; "
-                "--cache-quant-policy=uniform for now");
+        case KVQuantPolicy::q8kv: {
+            // Row-major Q8 KV (per-row fp16 scale). `kv_bits` and `group_size`
+            // are ignored — Q8_KV is always 8-bit with a single row scale.
+            if (std::lround(bits_f) != 8) {
+                static bool warned = false;
+                if (!warned) {
+                    std::cerr << "[kv-cache] q8kv policy ignores --kv-bits "
+                              << bits_f << " (Q8_KV is always 8-bit)\n";
+                    warned = true;
+                }
+            }
+            for (size_t i = 0; i < cache.size(); i++) {
+                auto& c = cache[i];
+                if (!c.is_quantized() && c.offset() > 0) {
+                    auto st = c.state();
+                    if (st.size() == 2) {
+                        KVCacheQ8KV qc;
+                        qc.update(st[0], st[1]);
+                        cache[i] = KVCache(std::move(qc));
+                    }
+                }
+            }
+            return;
+        }
     }
 }
 

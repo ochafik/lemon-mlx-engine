@@ -142,12 +142,13 @@ TEST_CASE("maybe_quantize_kv_cache routes stub policies to throw", "[kvcache][po
                                             KVQuantPolicy::hadamard),
             std::runtime_error);
     }
-    SECTION("q8kv throws not-implemented") {
+    SECTION("q8kv path runs and quantizes the cache") {
         auto cache = build_cache();
-        REQUIRE_THROWS_AS(
-            mlx_lm::maybe_quantize_kv_cache(cache, 8.0f, 64, 0,
-                                            KVQuantPolicy::q8kv),
-            std::runtime_error);
+        // Q8_KV is now implemented (I8). Should swap to KVCacheQ8KV and
+        // report is_quantized() == true.
+        mlx_lm::maybe_quantize_kv_cache(cache, 8.0f, 64, 0,
+                                        KVQuantPolicy::q8kv);
+        REQUIRE(cache[0].is_quantized());
     }
     SECTION("uniform path runs and quantizes the cache") {
         auto cache = build_cache();
