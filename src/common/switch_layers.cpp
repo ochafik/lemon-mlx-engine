@@ -113,7 +113,11 @@ mx::array SwitchGLU::operator()(
     // Expand dims for gather_mm: add [-2, -3]
     auto x_expanded = mx::expand_dims(mx::expand_dims(x, -2), -3);
 
-    bool do_sort = (indices.size() >= 64);
+    // Sort routing indices so the Metal `gather_qmm_rhs` fast-path can fire
+    // (mlx/backend/metal/quantized.cpp:1483 — requires sorted_indices and
+    // B >= 16). The old threshold of 64 kept medium-T prefill off the
+    // batched-per-expert path. See docs/MOE_DISPATCH_AUDIT.md.
+    bool do_sort = (indices.size() >= 16);
 
     mx::array work_x = x_expanded;
     mx::array idx = indices;
