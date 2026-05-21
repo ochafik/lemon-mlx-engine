@@ -30,6 +30,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -110,9 +111,27 @@ mx::array polar_codebook(int bits) {
 
     int n = 1 << bits;
     std::vector<float> centroids(n);
+    // Lloyd-Max optimal centroids for a standard Gaussian source with
+    // equal-probability buckets. The bucket boundaries split [0, 1] CDF
+    // into n equal-probability cells; the centroid is the conditional
+    // mean of the bucket: E[X | a < X < b] = (φ(a) - φ(b)) / (Φ(b) - Φ(a))
+    //                                        = n · (φ(a) - φ(b))    (Φ(b)-Φ(a) = 1/n)
+    // where φ is the standard Gaussian PDF and Φ is the CDF.
+    auto gauss_pdf = [](double x) {
+        static constexpr double SQRT_2PI = 2.5066282746310002;
+        return std::exp(-0.5 * x * x) / SQRT_2PI;
+    };
     for (int k = 0; k < n; ++k) {
-        double p = (static_cast<double>(k) + 0.5) / static_cast<double>(n);
-        centroids[k] = static_cast<float>(probit(p));
+        double p_lo = static_cast<double>(k)     / static_cast<double>(n);
+        double p_hi = static_cast<double>(k + 1) / static_cast<double>(n);
+        double a = (k == 0)     ? -std::numeric_limits<double>::infinity()
+                                 : probit(p_lo);
+        double b = (k == n - 1) ?  std::numeric_limits<double>::infinity()
+                                 : probit(p_hi);
+        double phi_a = std::isinf(a) ? 0.0 : gauss_pdf(a);
+        double phi_b = std::isinf(b) ? 0.0 : gauss_pdf(b);
+        // E[X | bucket k] = n * (phi_a - phi_b)  (because P(bucket) = 1/n)
+        centroids[k] = static_cast<float>(static_cast<double>(n) * (phi_a - phi_b));
     }
     auto arr = mx::array(centroids.data(), {n}, mx::float32);
     mx::eval(arr); // materialize once so subsequent lookups are O(1).
@@ -120,20 +139,23 @@ mx::array polar_codebook(int bits) {
     return emp->second;
 }
 
-// Per-group scale = sqrt(mean(x^2)) along the group axis. For a Gaussian
-// input that is exactly σ; for slightly heavier tails it is the natural
-// scale parameter for the quantile codebook.
+// Per-group scale = max(|x|) along the group axis, divided by the codebook
+// max-abs. This stretches data into codebook support without tail clipping
+// while preserving codebook density-matching. Symmetric (zero-mean) only —
+// Hadamard outputs are zero-mean by construction. The *shape* of the
+// codebook (Lloyd-Max Gaussian; denser near zero) is what gives the polar
+// win over a uniform-grid codebook with the same range.
 static mx::array per_group_scale(
     const mx::array& x_grouped,
-    int /*group_size*/)
+    const mx::array& codebook)
 {
-    // x_grouped: [..., G, group_size]
-    auto sq = mx::multiply(x_grouped, x_grouped);
-    auto mean_sq = mx::mean(sq, /*axis=*/-1, /*keepdims=*/false);
-    // Floor to avoid divide-by-zero on degenerate (all-zero) groups.
-    auto floored = mx::maximum(mean_sq,
-        mx::array(1e-12f, mean_sq.dtype()));
-    return mx::sqrt(floored);
+    auto abs_x = mx::abs(x_grouped);
+    auto max_abs = mx::max(abs_x, /*axis=*/-1, /*keepdims=*/false);
+    auto floored = mx::maximum(max_abs,
+        mx::array(1e-12f, max_abs.dtype()));
+    auto abs_cb = mx::abs(codebook);
+    auto cb_max = mx::max(abs_cb, /*axis=*/0, /*keepdims=*/false);
+    return mx::divide(floored, cb_max);
 }
 
 // Nearest-centroid via argmin over |x - centroid|. Returns uint32 codes
@@ -179,14 +201,14 @@ PolarQuantTuple polar_quantize(
     grouped_shape.push_back(group_size);
     auto grouped = mx::reshape(x_f32, grouped_shape);
 
-    auto scales = per_group_scale(grouped, group_size);     // [..., G]
+    auto cb = polar_codebook(bits);
+    auto scales = per_group_scale(grouped, cb);             // [..., G]
     // Normalize.
     auto scales_e = mx::expand_dims(scales, -1);            // [..., G, 1]
     auto x_norm = mx::divide(grouped, scales_e);            // [..., G, group_size]
     // Flatten last two dims back to D.
     auto x_norm_flat = mx::reshape(x_norm, orig_shape);     // [..., D]
 
-    auto cb = polar_codebook(bits);
     auto codes = nearest_centroid(x_norm_flat, cb);         // [..., D]
 
     // Reconstruct for QJL gating (cheap: take + multiply).
@@ -238,10 +260,11 @@ mx::array polar_dequantize(
 // ---- QJL ----------------------------------------------------------------
 
 float polar_qjl_step(int bits) {
-    // Conservative half-step: average gap between adjacent centroids in σ
-    // units, divided by 2. For B=4 (16 centroids on the Gaussian quantile
-    // grid), this is ≈ 0.247 σ; for B=3 it's ≈ 0.48 σ; for B=2 ≈ 0.95 σ.
-    // Compute by scanning the codebook on the C++ side (cheap, B≤8).
+    // Optimal MSE-minimizing correction step given a 1-bit sign: for
+    // residuals uniformly distributed in [-Δ/2, +Δ/2] (Δ = bin width),
+    // E[|residual| | sign] = Δ/4. So the optimal additive correction
+    // given the sign of the residual is ±Δ/4 — NOT ±Δ/2, which would
+    // over-correct.
     auto cb = polar_codebook(bits);
     mx::eval(cb);
     int L = cb.shape(0);
@@ -249,7 +272,7 @@ float polar_qjl_step(int bits) {
     double sum_gap = 0.0;
     for (int i = 1; i < L; ++i) sum_gap += static_cast<double>(p[i] - p[i - 1]);
     double avg_gap = sum_gap / std::max(1, L - 1);
-    return static_cast<float>(0.5 * avg_gap);
+    return static_cast<float>(0.25 * avg_gap);
 }
 
 // Pack one sign bit per element along the last axis into uint32 words.
