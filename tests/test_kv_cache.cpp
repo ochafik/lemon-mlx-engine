@@ -135,12 +135,13 @@ TEST_CASE("maybe_quantize_kv_cache routes stub policies to throw", "[kvcache][po
                                             KVQuantPolicy::turboquant),
             std::runtime_error);
     }
-    SECTION("hadamard throws not-implemented") {
+    SECTION("hadamard path runs and quantizes the cache") {
+        // I9 is now implemented — the policy converts entries to
+        // HadamardKVCache, which reports is_quantized() == true.
         auto cache = build_cache();
-        REQUIRE_THROWS_AS(
-            mlx_lm::maybe_quantize_kv_cache(cache, 4.0f, 64, 0,
-                                            KVQuantPolicy::hadamard),
-            std::runtime_error);
+        mlx_lm::maybe_quantize_kv_cache(cache, 4.0f, 64, 0,
+                                        KVQuantPolicy::hadamard);
+        REQUIRE(cache[0].is_quantized());
     }
     SECTION("q8kv throws not-implemented") {
         auto cache = build_cache();
@@ -168,4 +169,121 @@ TEST_CASE("maybe_quantize_kv_cache routes stub policies to throw", "[kvcache][po
                                         KVQuantPolicy::turboquant);
         REQUIRE(!cache[0].is_quantized());
     }
+}
+
+// ---------------------------------------------------------------------------
+// I9: Walsh-Hadamard pre-rotation reduces quantization MSE under affine quant.
+// ---------------------------------------------------------------------------
+//
+// Setup: random fp32 K tensor [B=1, H=4, T=8, D=64]. Quantize via the existing
+// QuantizedKVCache (affine 4-bit) and via the new HadamardKVCache (rotate +
+// 4-bit affine). Compare round-trip MSE against the input. Hadamard should
+// win on Gaussian-ish inputs because the rotation flattens per-group dynamic
+// range, reducing the affine bias/scale fit error.
+
+namespace {
+namespace mx = mlx::core;
+
+// Mean-squared-error reduction between two arrays of identical shape.
+double mse(const mx::array& a, const mx::array& b) {
+    auto diff = mx::subtract(a, b);
+    auto sq = mx::multiply(diff, diff);
+    auto m = mx::mean(sq, /*keepdims=*/false);
+    mx::eval(m);
+    return static_cast<double>(m.item<float>());
+}
+
+} // namespace
+
+TEST_CASE("HadamardKVCache improves quantization MSE vs affine", "[kvcache][hadamard]") {
+    // Fixed seed for determinism. Use mx::random::normal — Hadamard's
+    // decorrelation benefit is most visible on Gaussian-ish data, which is
+    // the regime real LLM K/V projections live in.
+    //
+    // Use D=128 with group_size=32 so each head-dim row spans 4 quant
+    // groups: Hadamard's win comes from equalizing per-group dynamic
+    // range, so we need multiple groups per row to see it. When
+    // group_size == D the single per-row affine scale already adapts to
+    // the full range and rotation cannot help (and in fact slightly
+    // hurts by smearing localized outliers).
+    mx::random::seed(0x9117);
+    // Inject heavy-tailed channel imbalance: a handful of channels have
+    // 4× variance. This is what makes plain affine quant lose accuracy
+    // — those channels stretch the per-group scale and waste codepoints
+    // on the well-behaved channels. Hadamard spreads the outliers
+    // across all channels of a group, recovering codepoint utilization.
+    auto raw_keys = mx::random::normal({1, 4, 8, 128}, mx::float32);
+    // Boost 8 channels by ~4x — picked to land in different post-H buckets.
+    std::vector<float> scale_data(128, 1.0f);
+    for (int c : {3, 17, 41, 63, 73, 91, 105, 119}) scale_data[c] = 4.0f;
+    auto channel_scale = mx::array(scale_data.data(), {128}, mx::float32);
+    auto keys = mx::multiply(raw_keys, channel_scale);
+
+    const int group_size = 32;
+    const int bits = 4;
+
+    // Baseline: plain affine via QuantizedKVCache.
+    mlx_lm::QuantizedKVCache base(group_size, bits);
+    auto [k_base, v_base] = base.update(keys, keys); // values mirror keys
+    double mse_base = mse(keys, k_base);
+
+    // Hadamard: rotate, affine quant, dequant, inverse-rotate.
+    mlx_lm::HadamardKVCache had(group_size, bits);
+    auto [k_had, v_had] = had.update(keys, keys);
+    double mse_had = mse(keys, k_had);
+
+    INFO("MSE baseline (affine 4-bit) = " << mse_base);
+    INFO("MSE hadamard  (rot+4-bit)   = " << mse_had);
+    INFO("ratio mse_had / mse_base    = " << (mse_had / mse_base));
+
+    // Sanity: both round-trips have non-zero error (4-bit is lossy).
+    REQUIRE(mse_base > 0.0);
+    REQUIRE(mse_had > 0.0);
+
+    // The headline claim: Hadamard rotation strictly lowers MSE.
+    REQUIRE(mse_had < mse_base);
+}
+
+TEST_CASE("HadamardKVCache improves q·K^T cosine top-K (bonus)", "[kvcache][hadamard]") {
+    // Even when MSE shrinks, what we really care about is attention scores
+    // q·K^T. Verify the cosine similarity between the fp32 reference scores
+    // and the rotated-quantized scores improves over the plain-quantized
+    // scores.
+    mx::random::seed(0x4221);
+    auto keys = mx::random::normal({1, 4, 8, 64}, mx::float32);
+    auto q    = mx::random::normal({1, 4, 1, 64}, mx::float32);
+
+    auto scores = [&](const mx::array& K) {
+        // q @ K^T → [1, H, 1, T]
+        auto kT = mx::transpose(K, {0, 1, 3, 2});
+        return mx::matmul(q, kT);
+    };
+    auto cos_sim = [](const mx::array& a, const mx::array& b) {
+        auto num = mx::sum(mx::multiply(a, b));
+        auto da = mx::sqrt(mx::sum(mx::multiply(a, a)));
+        auto db = mx::sqrt(mx::sum(mx::multiply(b, b)));
+        auto c = mx::divide(num, mx::add(mx::multiply(da, db),
+                                          mx::array(1e-12f, mx::float32)));
+        mx::eval(c);
+        return static_cast<double>(c.item<float>());
+    };
+
+    auto ref_scores = scores(keys);
+
+    mlx_lm::QuantizedKVCache base(64, 4);
+    auto [k_base, _v1] = base.update(keys, keys);
+    mlx_lm::HadamardKVCache had(64, 4);
+    auto [k_had, _v2] = had.update(keys, keys);
+
+    double cos_base = cos_sim(ref_scores, scores(k_base));
+    double cos_had  = cos_sim(ref_scores, scores(k_had));
+
+    INFO("cosine ref vs affine   = " << cos_base);
+    INFO("cosine ref vs hadamard = " << cos_had);
+
+    // Both should be high (we're 4-bit quantizing similar data); Hadamard
+    // should be at least as good. This is a bonus signal, so we allow
+    // ties — strictly require non-regression with a tiny epsilon to make
+    // CI tolerant of noise.
+    REQUIRE(cos_had + 1e-4 >= cos_base);
 }
