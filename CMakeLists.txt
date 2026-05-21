@@ -113,6 +113,7 @@ target_include_directories(mlx-lm-core PUBLIC
 # Common library (shared infrastructure)
 add_library(mlx-lm-common
     src/common/kv_cache.cpp
+    src/common/turboquant.cpp
     src/common/attention_utils.cpp
     src/common/generate.cpp
     src/common/base_config.cpp
