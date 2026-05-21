@@ -1,6 +1,7 @@
 // Copyright © 2024-2025 Apple Inc. — Ported to C++
 
 #include <mlx-lm/common/kv_cache.h>
+#include <mlx-lm/common/turboquant.h>
 #include <mlx/mlx.h>
 
 #include <cmath>
@@ -368,6 +369,82 @@ HadamardKVCache::update_impl(
     offset_ += new_keys.shape(2);
     return {hadamard_dequantize_kv(keys_.value(), group_size_, bits_),
             hadamard_dequantize_kv(values_.value(), group_size_, bits_)};
+}
+
+// --- TurboQuantKVCache (I5) ---
+//
+// TurboQuant = Walsh-Hadamard rotation + PolarQuant (Gaussian-CDF-matched
+// non-uniform scalar codebook) ± QJL 1-bit residual sign correction.
+//
+// Layout matches HadamardKVCache: per-token rows of (codes, scales, signs)
+// are concatenated along axis 2 (the time axis). The codes tensor has the
+// same logical shape as the input KV [B, H, T, D]; the scales tensor has
+// shape [B, H, T, D/group_size]; signs (if present) has [B, H, T, ⌈D/32⌉].
+
+static TurboQuantKVCache::QTuple turboquant_kv(
+    const mx::array& tensor, int group_size, int bits, bool use_qjl)
+{
+    auto rotated = mx::hadamard_transform(tensor);
+    auto pq = polar_quantize(rotated, bits, group_size);
+
+    mx::array signs = mx::zeros({0}, mx::uint32);
+    if (use_qjl) {
+        // Build a tentative reconstruction (no QJL) to compute residuals.
+        auto codes_for_reco = pq.codes;
+        PolarQuantTuple no_signs{
+            codes_for_reco,
+            pq.scales,
+            mx::zeros({0}, mx::uint32),
+        };
+        auto reco = polar_dequantize(no_signs, bits, group_size);
+        signs = qjl_correction(rotated, reco);
+    }
+
+    return TurboQuantKVCache::QTuple{
+        std::move(pq.codes),
+        std::move(pq.scales),
+        std::move(signs),
+    };
+}
+
+static mx::array turboquant_dequantize_kv(
+    const TurboQuantKVCache::QTuple& qt, int group_size, int bits)
+{
+    PolarQuantTuple pq{qt.codes, qt.scales, qt.signs};
+    auto rotated = polar_dequantize(pq, bits, group_size);
+    return mx::hadamard_transform(rotated);
+}
+
+std::pair<mx::array, mx::array>
+TurboQuantKVCache::update_impl(
+    const mx::array& new_keys,
+    const mx::array& new_values)
+{
+    auto qk = turboquant_kv(new_keys, group_size_, bits_, use_qjl_);
+    auto qv = turboquant_kv(new_values, group_size_, bits_, use_qjl_);
+
+    if (keys_.has_value()) {
+        QTuple k{
+            mx::concatenate({keys_->codes,  qk.codes},  2),
+            mx::concatenate({keys_->scales, qk.scales}, 2),
+            // For QJL: concat signs along T-axis too. Empty stays empty.
+            use_qjl_ ? mx::concatenate({keys_->signs, qk.signs}, 2) : keys_->signs,
+        };
+        QTuple v{
+            mx::concatenate({values_->codes,  qv.codes},  2),
+            mx::concatenate({values_->scales, qv.scales}, 2),
+            use_qjl_ ? mx::concatenate({values_->signs, qv.signs}, 2) : values_->signs,
+        };
+        keys_ = std::move(k);
+        values_ = std::move(v);
+    } else {
+        keys_ = std::move(qk);
+        values_ = std::move(qv);
+    }
+
+    offset_ += new_keys.shape(2);
+    return {turboquant_dequantize_kv(keys_.value(), group_size_, bits_),
+            turboquant_dequantize_kv(values_.value(), group_size_, bits_)};
 }
 
 // --- KVQuantPolicy parsing ---

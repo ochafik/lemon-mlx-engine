@@ -204,6 +204,46 @@ private:
     update_impl(const mlx::core::array& new_keys, const mlx::core::array& new_values);
 };
 
+// TurboQuant KV cache (I5).
+// Composes (1) Walsh-Hadamard rotation along head_dim with (2) PolarQuant
+// non-uniform scalar quant (Gaussian-CDF-matched centroids) and optionally
+// (3) QJL 1-bit residual-sign correction. Beats HadamardKVCache at the same
+// bit width because the codebook is matched to the post-rotation Gaussian
+// density rather than a uniform grid. See turboquant.{h,cpp}.
+class TurboQuantKVCache : public KVCacheBase<TurboQuantKVCache> {
+    friend class KVCacheBase<TurboQuantKVCache>;
+
+public:
+    // Encoded form per token row: codes + per-group sigma scales + optional
+    // QJL sign-bit packed array (empty when use_qjl_ is false).
+    struct QTuple {
+        mlx::core::array codes;
+        mlx::core::array scales;
+        mlx::core::array signs;
+    };
+
+    TurboQuantKVCache(int group_size, int bits, bool use_qjl = false)
+        : group_size_(group_size), bits_(bits), use_qjl_(use_qjl) {}
+
+    std::vector<mlx::core::array> state() const { return {}; }
+
+private:
+    std::optional<QTuple> keys_;
+    std::optional<QTuple> values_;
+    int offset_ = 0;
+    int group_size_;
+    int bits_;
+    bool use_qjl_;
+
+    int offset_impl() const { return offset_; }
+    std::optional<int> max_size_impl() const { return std::nullopt; }
+    bool is_trimmable_impl() const { return false; }
+    int trim_impl(int /*n*/) { return 0; }
+
+    std::pair<mlx::core::array, mlx::core::array>
+    update_impl(const mlx::core::array& new_keys, const mlx::core::array& new_values);
+};
+
 // Mamba-style state space model cache.
 // Stores conv_state (index 0) and ssm_state (index 1).
 class MambaCache {
@@ -276,16 +316,17 @@ public:
 // std::variant internally instead of virtual dispatch.
 class KVCache {
 public:
-    using CacheVariant = std::variant<KVCacheSimple, RotatingKVCache, MambaCache, CompoundCache, QuantizedKVCache, HadamardKVCache>;
+    using CacheVariant = std::variant<KVCacheSimple, RotatingKVCache, MambaCache, CompoundCache, QuantizedKVCache, HadamardKVCache, TurboQuantKVCache>;
 
     KVCache() : impl_(KVCacheSimple{}) {}
 
-    explicit KVCache(KVCacheSimple c)    : impl_(std::move(c)) {}
-    explicit KVCache(RotatingKVCache c)  : impl_(std::move(c)) {}
-    explicit KVCache(MambaCache c)       : impl_(std::move(c)) {}
-    explicit KVCache(CompoundCache c)    : impl_(std::move(c)) {}
-    explicit KVCache(QuantizedKVCache c) : impl_(std::move(c)) {}
-    explicit KVCache(HadamardKVCache c)  : impl_(std::move(c)) {}
+    explicit KVCache(KVCacheSimple c)     : impl_(std::move(c)) {}
+    explicit KVCache(RotatingKVCache c)   : impl_(std::move(c)) {}
+    explicit KVCache(MambaCache c)        : impl_(std::move(c)) {}
+    explicit KVCache(CompoundCache c)     : impl_(std::move(c)) {}
+    explicit KVCache(QuantizedKVCache c)  : impl_(std::move(c)) {}
+    explicit KVCache(HadamardKVCache c)   : impl_(std::move(c)) {}
+    explicit KVCache(TurboQuantKVCache c) : impl_(std::move(c)) {}
 
     // Access the underlying MambaCache (returns nullptr if not a MambaCache).
     // For CompoundCache, returns the MambaCache sub-part.
@@ -328,7 +369,8 @@ public:
     // (QuantizedKVCache or HadamardKVCache).
     bool is_quantized() const {
         return std::get_if<QuantizedKVCache>(&impl_) != nullptr
-            || std::get_if<HadamardKVCache>(&impl_) != nullptr;
+            || std::get_if<HadamardKVCache>(&impl_) != nullptr
+            || std::get_if<TurboQuantKVCache>(&impl_) != nullptr;
     }
 
 private:
